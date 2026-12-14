@@ -9,55 +9,70 @@ GUARDS = UNITS[30] << 64
 FULL = (1 << 64) - 1
 
 
-def prepare(i, lines, columns, rows, keep):
-    # Most searches touch only part of the matrix. Cache on first use.
+def prepare(i, ctx):
+    table, rows, lines, failed, columns, keep, pending = ctx
     mask = conflict = 0
     for j in lines[i]:
         mask |= LANES[j]
         conflict |= columns[j]
-    rows[i] = mask
     keep[i] = FULL ^ conflict
+    rows[i] = mask
     return mask
 
 
-def witness(left, available, ctx):
-    table, unit, rows, lines, failed, columns, keep = ctx
+def witness(left, available, ctx, budget=-1):
+    table, rows, lines, failed, columns, keep, pending = ctx
     selected = 0
     while left:
-        active = table & (available * unit)
-        # Subtract one only in uncovered lanes. The lowest guard
-        # that borrows identifies an empty lane, even across gaps.
+        # One guard bit per lane. Only the first borrow matters.
+        active = table & (available * left)
         rest = active - left
         if rest & GUARDS:
             return -1
+        # Strip one candidate per column. Subtracting from a lane's
+        # guard leaves its guard set exactly when the lane is now empty.
         work = active & rest
-        rest = work - left
-        bad = rest & GUARDS
+        bad = ((GUARDS - work) >> 64) & left
         if bad:
-            # Removing one bit emptied this column: force its row.
-            bit = columns[(bad & -bad).bit_length() // 65 - 1] & available
-            selected |= bit
-            i = bit.bit_length() - 1
-            left ^= rows[i] or prepare(i, lines, columns, rows, keep)
-            available &= keep[i]
+            while bad:
+                bit = columns[bad.bit_length() // 65] & available
+                if not bit:
+                    return -1
+                selected |= bit
+                i = bit.bit_length() - 1
+                left ^= rows[i] or prepare(i, ctx)
+                available &= keep[i]
+                bad &= left
             continue
 
-        # After the empty-column test, the union of the available rows
-        # equals left, so available alone is a sufficient cache key.
+        # A short include-first search fixes a prefix in priority order.
+        # Failed inclusions consume more of the budget than successes.
+        if budget > 0:
+            i = available.bit_length() - 1
+            mask = rows[i] or prepare(i, ctx)
+            tail = witness(left ^ mask, available & keep[i], ctx, budget - 1)
+            if tail >= 0:
+                return selected | tail | BITS[i]
+            available ^= BITS[i]
+            budget = budget - 3 if budget > 3 else 0
+            continue
+
+        # All remaining columns have candidates, so available determines left.
         if available in failed:
             return -1
-        while True:
-            work &= rest
-            rest = work - left
-            bad = rest & GUARDS
-            if bad:
-                break
-        choices = columns[(bad & -bad).bit_length() // 65 - 1] & available
+        while not bad:
+            work &= work - left
+            bad = ((GUARDS - work) >> 64) & left
+        choices = columns[bad.bit_length() // 65] & available
         while choices:
             i = choices.bit_length() - 1
-            mask = rows[i] or prepare(i, lines, columns, rows, keep)
+            mask = rows[i] or prepare(i, ctx)
             tail = witness(left ^ mask, available & keep[i], ctx)
             if tail >= 0:
+                # Only the successful transition out of prefix search
+                # records a residual problem. Pure feasibility calls use -1.
+                if budget == 0:
+                    pending[:] = left, available
                 return selected | tail | BITS[i]
             choices ^= BITS[i]
         failed.add(available)
@@ -72,45 +87,39 @@ def cover(lines, n, count):
     for bit, row in zip(BITS, lines):
         for j in row:
             columns[j] |= bit
-    if 0 in columns:
-        return '-1'
     table = 0
-    for m in reversed(columns):
+    for m in columns[::-1]:
         table = (table << 65) | m
     rows = [0] * n
-    keep = rows.copy()
-    left = UNITS[count]
-    ctx = table, left, rows, lines, set(), columns, keep
-    available = (1 << n) - 1
-    solution = 0
+    keep = [0] * n
+    pending = []
+    ctx = table, rows, lines, set(), columns, keep, pending
+    solution = witness(UNITS[count], (1 << n) - 1, ctx, 7)
+    if solution < 0:
+        return '-1'
+    if pending:
+        left, available = pending
+        while left:
+            i = available.bit_length() - 1
+            bit = BITS[i]
+            mask = rows[i] or prepare(i, ctx)
+            if not solution & bit:
+                tail = witness(left ^ mask, available & keep[i], ctx)
+                if tail < 0:
+                    available ^= bit
+                    continue
+                # Keep fixed and forced rows, replacing just the suffix.
+                solution = (solution & ~available) | bit | tail
+            left ^= mask
+            available &= keep[i]
     answer = []
-    while left:
-        # Include the earliest row iff some completion contains it.
-        # A previous witness can prove this without another search.
-        i = available.bit_length() - 1
-        bit = BITS[i]
-        mask = rows[i] or prepare(i, lines, columns, rows, keep)
-        if not solution & bit:
-            tail = witness(left ^ mask, available & keep[i], ctx)
-            if tail < 0:
-                available ^= bit
-                if not available:
-                    return '-1'
-                # After four failed starts, check the whole residual problem.
-                if not solution and i == n - 4:
-                    solution = witness(left, available, ctx)
-                    if solution < 0:
-                        return '-1'
-                continue
-            solution = tail
+    while solution:
+        i = solution.bit_length() - 1
         answer.append(INDEX[n - 1 - i])
-        left ^= mask
-        available &= keep[i]
+        solution ^= BITS[i]
     return ' '.join(answer)
 
 
-# Label digits with bit 4 and newlines with bit 7. Emit numbers with
-# bit 7 set so digit zero survives deletion of empty byte positions.
 LABEL = bytes.maketrans(b'0123456789 \n', bytes(range(16, 26)) + b'\x00\x80')
 DECODE = bytes.maketrans(bytes(range(128, 193)) + b'@', bytes(range(65)) + b'|')
 
@@ -144,9 +153,6 @@ if __name__ == '__main__':
     src = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
     dst = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
     name, = os.listdir(src)
-    with open(src + '/' + name, 'rb') as source:
-        result = solve(source.read())
-    with open(dst + '/' + name[:-3] + '.out', 'wb') as target:
-        target.write(result.encode())
-    # The grader runs one batch per process. Both files are closed.
+    with open(src + '/' + name, 'rb', 0) as fin, open(dst + '/' + name[:-3] + '.out', 'wb') as fout:
+        fout.write(solve(fin.read()).encode())
     os._exit(0)
