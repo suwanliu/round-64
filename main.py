@@ -9,79 +9,84 @@ GUARDS = UNITS[30] << 64
 FULL = (1 << 64) - 1
 
 
-def prepare(i, ctx):
-    table, rows, lines, failed, columns, keep, pending = ctx
-    mask = conflict = 0
+def prepare(i, rows, lines, columns, keep):
+    conflict = mask = 0
     for j in lines[i]:
         mask |= LANES[j]
         conflict |= columns[j]
-    keep[i] = FULL ^ conflict
     rows[i] = mask
+    keep[i] = FULL ^ conflict
     return mask
 
 
-def witness(left, available, ctx, budget=-1):
-    table, rows, lines, failed, columns, keep, pending = ctx
+def search(left, available, ctx, budget=0):
+    table, rows, lines, memo, columns, keep = ctx
     selected = 0
     while left:
-        # One guard bit per lane. Only the first borrow matters.
+        # The first empty column borrows through its guard bit.
         active = table & (available * left)
         rest = active - left
         if rest & GUARDS:
             return -1
-        # Strip one candidate per column. Subtracting from a lane's
-        # guard leaves its guard set exactly when the lane is now empty.
+
+        # Strip one candidate per column. If none remain, every row
+        # is mandatory and there can be no overlap.
         work = active & rest
-        bad = ((GUARDS - work) >> 64) & left
-        if bad:
-            while bad:
-                bit = columns[bad.bit_length() // 65] & available
+        if not work:
+            return selected | available
+        forced = ((GUARDS - work) >> 64) & left
+        if forced:
+            while forced:
+                bit = columns[forced.bit_length() // 65] & available
                 if not bit:
                     return -1
                 selected |= bit
                 i = bit.bit_length() - 1
-                left ^= rows[i] or prepare(i, ctx)
+                left ^= rows[i] or prepare(i, rows, lines, columns, keep)
                 available &= keep[i]
-                bad &= left
+                forced &= left
             continue
 
-        # A short include-first search fixes a prefix in priority order.
-        # Failed inclusions consume more of the budget than successes.
-        if budget > 0:
+        # Try the earliest row first for a bounded prefix. Reserve the
+        # last few steps for subproblems with many alternatives.
+        if budget > 5 or (budget > 0 and available.bit_count() >= 2 * left.bit_count()):
             i = available.bit_length() - 1
-            mask = rows[i] or prepare(i, ctx)
-            tail = witness(left ^ mask, available & keep[i], ctx, budget - 1)
+            mask = rows[i] or prepare(i, rows, lines, columns, keep)
+            tail = search(left ^ mask, available & keep[i], ctx, budget - 1)
             if tail >= 0:
                 return selected | tail | BITS[i]
             available ^= BITS[i]
-            budget = budget - 3 if budget > 3 else 0
+            budget -= 3
             continue
 
-        # All remaining columns have candidates, so available determines left.
-        if available in failed:
-            return -1
-        while not bad:
+        # Every uncovered column has candidates, so available determines left.
+        hit = memo.get(available)
+        if hit is not None:
+            return hit | selected
+        while not forced:
             work &= work - left
-            bad = ((GUARDS - work) >> 64) & left
-        choices = columns[bad.bit_length() // 65] & available
+            forced = ((GUARDS - work) >> 64) & left
+        choices = columns[forced.bit_length() // 65] & available
+        best = -1
         while choices:
             i = choices.bit_length() - 1
-            mask = rows[i] or prepare(i, ctx)
-            tail = witness(left ^ mask, available & keep[i], ctx)
-            if tail >= 0:
-                # Only the successful transition out of prefix search
-                # records a residual problem. Pure feasibility calls use -1.
-                if budget == 0:
-                    pending[:] = left, available
-                return selected | tail | BITS[i]
-            choices ^= BITS[i]
-        failed.add(available)
-        return -1
+            mask = rows[i] or prepare(i, rows, lines, columns, keep)
+            bit = BITS[i]
+            remaining = available & keep[i]
+            # Even taking every remaining row cannot beat a larger mask.
+            if (remaining | bit) > best:
+                tail = search(left ^ mask, remaining, ctx) | bit
+                if tail > best:
+                    best = tail
+            choices ^= bit
+        memo[available] = best
+        return best | selected
     return selected
 
 
 def cover(lines, n, count):
-    # Assign higher bits to earlier rows, so bit_length gives priority.
+    # Earlier rows have higher bits. No cover is a proper subset of
+    # another, so the largest mask gives the first sorted index list.
     lines.reverse()
     columns = [0] * count
     for bit, row in zip(BITS, lines):
@@ -92,26 +97,17 @@ def cover(lines, n, count):
         table = (table << 65) | m
     rows = [0] * n
     keep = [0] * n
-    pending = []
-    ctx = table, rows, lines, set(), columns, keep, pending
-    solution = witness(UNITS[count], (1 << n) - 1, ctx, 7)
+    ctx = table, rows, lines, {}, columns, keep
+    entries = table.bit_count()
+    if entries < 2 * n:
+        budget = 5
+    elif entries * 5 < n * 14:
+        budget = 17
+    else:
+        budget = 10
+    solution = search(UNITS[count], (1 << n) - 1, ctx, budget)
     if solution < 0:
         return '-1'
-    if pending:
-        left, available = pending
-        while left:
-            i = available.bit_length() - 1
-            bit = BITS[i]
-            mask = rows[i] or prepare(i, ctx)
-            if not solution & bit:
-                tail = witness(left ^ mask, available & keep[i], ctx)
-                if tail < 0:
-                    available ^= bit
-                    continue
-                # Keep fixed and forced rows, replacing just the suffix.
-                solution = (solution & ~available) | bit | tail
-            left ^= mask
-            available &= keep[i]
     answer = []
     while solution:
         i = solution.bit_length() - 1
@@ -120,21 +116,20 @@ def cover(lines, n, count):
     return ' '.join(answer)
 
 
-LABEL = bytes.maketrans(b'0123456789 \n', bytes(range(16, 26)) + b'\x00\x80')
-DECODE = bytes.maketrans(bytes(range(128, 193)) + b'@', bytes(range(65)) + b'|')
+LABEL = bytes.maketrans(b'0123456789 \n', bytes(range(10)) + b'\x10\x18')
+DECODE = bytes.maketrans(bytes(range(160, 170)) + bytes(range(240, 250)) + b'\x08',
+                         bytes(range(10)) * 2 + b'|')
 
 
 def unpack(data):
+    # Each token ends just before a separator. At the last digit, take
+    # ten times the previous byte plus this digit. A preceding space or
+    # LF tags a single digit with 160 or 240. All sums fit in one byte.
+    data = b' ' + data
     size = len(data)
     raw = int.from_bytes(data.translate(LABEL), 'little')
-    ones = int.from_bytes(b'\x01' * size, 'little')
-    digits = raw & (ones * 15)
-    mark = (raw >> 4) & ones
-    end = mark & ~(mark >> 8)
-    # Each decimal token has one or two digits. At its last byte take
-    # the digit plus ten times its predecessor. The sum fits in a byte.
-    pairs = digits * (1 + 10 * 256)
-    packed = ((pairs | (ones << 7)) & (end * 255)) | ((raw >> 1) & (ones << 6))
+    marks = raw & int.from_bytes(b'\x10' * size, 'little')
+    packed = ((raw * 2561) & (marks * 255 >> 12)) | ((marks >> 1) & raw)
     return packed.to_bytes(size, 'little').translate(DECODE, b'\x00').split(b'|')
 
 
