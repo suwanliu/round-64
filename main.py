@@ -4,68 +4,70 @@ import os
 INDEX = [str(i) for i in range(64)]
 BITS = [1 << i for i in range(64)]
 LANES = [1 << (65 * j) for j in range(30)]
-UNITS = [sum(LANES[:n]) for n in range(31)]
-GUARDS = UNITS[30] << 64
+UNITS = [(1 << (65 * n)) // ((1 << 65) - 1) for n in range(31)]
 FULL = (1 << 64) - 1
 
 
 def prepare(i, rows, lines, columns, keep):
-    conflict = mask = 0
-    for j in lines[i]:
+    # Each row has at least one column.
+    line = iter(lines[i])
+    j = next(line)
+    mask = LANES[j]
+    conflict = columns[j]
+    for j in line:
         mask |= LANES[j]
         conflict |= columns[j]
     rows[i] = mask
-    keep[i] = FULL ^ conflict
+    keep[i] = FULL - conflict
     return mask
 
 
 def search(left, available, ctx, budget=0):
-    table, rows, lines, memo, columns, keep = ctx
+    table, rows, lines, memo, columns, keep, guard = ctx
     selected = 0
     while left:
         # The first empty column borrows through its guard bit.
         active = table & (available * left)
         rest = active - left
-        if rest & GUARDS:
+        if rest & guard:
             return -1
 
-        # Strip one candidate per column. If none remain, every row
-        # is mandatory and there can be no overlap.
+        # Clear the lowest candidate in every column. If all lanes
+        # are now empty, every remaining row belongs to the cover.
         work = active & rest
         if not work:
             return selected | available
-        forced = ((GUARDS - work) >> 64) & left
+        while not (forced := ((guard - work) >> 64) & left):
+            if budget <= 0 or (budget <= 5 and available.bit_count() < 2 * left.bit_count()):
+                break
+            i = available.bit_length() - 1
+            mask = rows[i] or prepare(i, rows, lines, columns, keep)
+            tail = search(left ^ mask, available & keep[i], ctx, budget - 1)
+            if tail >= 0:
+                return selected + tail + BITS[i]
+            available -= BITS[i]
+            budget -= 3
+            # Each affected column had at least two candidates. Its
+            # highest bit survived the low-bit removal, so erase it here.
+            work ^= mask << i
         if forced:
             while forced:
                 bit = columns[forced.bit_length() // 65] & available
                 if not bit:
                     return -1
-                selected |= bit
+                selected += bit
                 i = bit.bit_length() - 1
                 left ^= rows[i] or prepare(i, rows, lines, columns, keep)
                 available &= keep[i]
                 forced &= left
             continue
 
-        # Try the earliest row first for a bounded prefix. Reserve the
-        # last few steps for subproblems with many alternatives.
-        if budget > 5 or (budget > 0 and available.bit_count() >= 2 * left.bit_count()):
-            i = available.bit_length() - 1
-            mask = rows[i] or prepare(i, rows, lines, columns, keep)
-            tail = search(left ^ mask, available & keep[i], ctx, budget - 1)
-            if tail >= 0:
-                return selected | tail | BITS[i]
-            available ^= BITS[i]
-            budget -= 3
-            continue
-
         # Every uncovered column has candidates, so available determines left.
-        hit = memo.get(available)
-        if hit is not None:
-            return hit | selected
+        if available in memo:
+            return memo[available] | selected
         while not forced:
             work &= work - left
-            forced = ((GUARDS - work) >> 64) & left
+            forced = ((guard - work) >> 64) & left
         choices = columns[forced.bit_length() // 65] & available
         best = -1
         while choices:
@@ -73,46 +75,38 @@ def search(left, available, ctx, budget=0):
             mask = rows[i] or prepare(i, rows, lines, columns, keep)
             bit = BITS[i]
             remaining = available & keep[i]
-            # Even taking every remaining row cannot beat a larger mask.
             if (remaining | bit) > best:
                 tail = search(left ^ mask, remaining, ctx) | bit
                 if tail > best:
                     best = tail
-            choices ^= bit
+            choices -= bit
         memo[available] = best
         return best | selected
     return selected
 
 
 def cover(lines, n, count):
-    # Earlier rows have higher bits. No cover is a proper subset of
-    # another, so the largest mask gives the first sorted index list.
-    lines.reverse()
+    # Rows arrive reversed. Earlier input rows have higher bits, so
+    # the largest solution mask gives the first sorted row list.
     columns = [0] * count
     for bit, row in zip(BITS, lines):
         for j in row:
-            columns[j] |= bit
+            columns[j] += bit
     table = 0
     for m in columns[::-1]:
         table = (table << 65) | m
-    rows = [0] * n
-    keep = [0] * n
-    ctx = table, rows, lines, {}, columns, keep
+    unit = UNITS[count]
+    ctx = table, [0] * n, lines, {}, columns, [0] * n, unit << 64
     entries = table.bit_count()
-    if entries < 2 * n:
-        budget = 5
-    elif entries * 5 < n * 14:
-        budget = 17
-    else:
-        budget = 10
-    solution = search(UNITS[count], (1 << n) - 1, ctx, budget)
+    budget = 5 if entries < 2 * n else 17 if entries * 5 < n * 14 else 10
+    solution = search(unit, (1 << n) - 1, ctx, budget)
     if solution < 0:
         return '-1'
     answer = []
     while solution:
         i = solution.bit_length() - 1
         answer.append(INDEX[n - 1 - i])
-        solution ^= BITS[i]
+        solution -= BITS[i]
     return ' '.join(answer)
 
 
@@ -139,7 +133,7 @@ def solve(data):
     i = 1
     for _ in range(lines[0][0]):
         n, count = lines[i]
-        answers.append(cover(lines[i+1:i+n+1], n, count))
+        answers.append(cover(lines[i+n:i:-1], n, count))
         i += n + 1
     return '\n'.join(answers)
 
