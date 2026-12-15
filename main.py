@@ -1,68 +1,68 @@
-"""Lexicographically first exact cover for each matrix in one batch."""
 import os
 
-INDEX = [str(i) for i in range(64)]
-BITS = [1 << i for i in range(64)]
+# Row codes are indexed by bit length. Slot zero represents an empty set.
+BITS = [0] + [1 << i for i in range(64)]
 LANES = [1 << (65 * j) for j in range(30)]
-UNITS = [(1 << (65 * n)) // ((1 << 65) - 1) for n in range(31)]
-FULL = (1 << 64) - 1
+UNIT = sum(LANES)
+FULL = 2**64 - 1
+INDEX = ('0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 '
+         '16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 '
+         '32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 '
+         '48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63').split()
 
 
 def prepare(i, rows, lines, columns, keep):
-    # Each row has at least one column.
     line = iter(lines[i])
     j = next(line)
     mask = LANES[j]
     conflict = columns[j]
     for j in line:
-        mask |= LANES[j]
-        conflict |= columns[j]
+        mask = mask | LANES[j]
+        conflict = conflict | columns[j]
     rows[i] = mask
     keep[i] = FULL - conflict
     return mask
 
 
 def search(left, available, ctx, budget=0):
-    table, rows, lines, memo, columns, keep, guard = ctx
+    table, rows, lines, memo, columns, keep, guard, tries = ctx
     selected = 0
     while left:
-        # The first empty column borrows through its guard bit.
+        # Each column has a guard bit for detecting an empty candidate set.
         active = table & (available * left)
         rest = active - left
         if rest & guard:
             return -1
 
-        # Clear the lowest candidate in every column. If all lanes
-        # are now empty, every remaining row belongs to the cover.
         work = active & rest
-        if not work:
-            return selected | available
         while not (forced := ((guard - work) >> 64) & left):
-            if budget <= 0 or (budget <= 5 and available.bit_count() < 2 * left.bit_count()):
+            if budget <= 5 and (budget <= 0 or available.bit_count() < 2 * left.bit_count()):
                 break
-            i = available.bit_length() - 1
+            i = available.bit_length()
             mask = rows[i] or prepare(i, rows, lines, columns, keep)
             tail = search(left ^ mask, available & keep[i], ctx, budget - 1)
             if tail >= 0:
                 return selected + tail + BITS[i]
             available -= BITS[i]
-            budget -= 3
-            # Each affected column had at least two candidates. Its
-            # highest bit survived the low-bit removal, so erase it here.
-            work ^= mask << i
+            # Exhaustion ends speculation, leaving the exact search.
+            budget -= next(tries, 64)
+            # Removing a low bit from each column kept the highest choice.
+            work ^= mask << (i - 1)
         if forced:
+            if not work:
+                return selected | available
             while forced:
                 bit = columns[forced.bit_length() // 65] & available
                 if not bit:
                     return -1
                 selected += bit
-                i = bit.bit_length() - 1
+                i = bit.bit_length()
                 left ^= rows[i] or prepare(i, rows, lines, columns, keep)
                 available &= keep[i]
                 forced &= left
             continue
 
-        # Every uncovered column has candidates, so available determines left.
+        # Here every remaining column has candidates, so available determines left.
         if available in memo:
             return memo[available] | selected
         while not forced:
@@ -71,7 +71,7 @@ def search(left, available, ctx, budget=0):
         choices = columns[forced.bit_length() // 65] & available
         best = -1
         while choices:
-            i = choices.bit_length() - 1
+            i = choices.bit_length()
             mask = rows[i] or prepare(i, rows, lines, columns, keep)
             bit = BITS[i]
             remaining = available & keep[i]
@@ -85,63 +85,75 @@ def search(left, available, ctx, budget=0):
     return selected
 
 
-def cover(lines, n, count):
-    # Rows arrive reversed. Earlier input rows have higher bits, so
-    # the largest solution mask gives the first sorted row list.
+def cover(lines, n, count, answers):
+    # Reversed rows put the earliest index at the highest bit.
+    lines.insert(0, b'')
     columns = [0] * count
     for bit, row in zip(BITS, lines):
         for j in row:
-            columns[j] += bit
+            columns[j] = columns[j] + bit
     table = 0
     for m in columns[::-1]:
         table = (table << 65) | m
-    unit = UNITS[count]
-    ctx = table, [0] * n, lines, {}, columns, [0] * n, unit << 64
+    unit = UNIT >> (1950 - 65 * count)  # 30 lanes of 65 bits
+    ctx = table, [0] * 65, lines, {}, columns, [0] * 65, unit << 64, iter(b'\x03' * 32)
     entries = table.bit_count()
-    budget = 5 if entries < 2 * n else 17 if entries * 5 < n * 14 else 10
-    solution = search(unit, (1 << n) - 1, ctx, budget)
+    available = (1 << n) - 1
+    if entries * 5 < 14 * n:
+        budget = 22
+        if entries < 2 * n + count % 2 or columns[0] in columns[1:]:
+            # An inconsistent equation modulo two rules out a cover.
+            pivots = {}
+            for m in columns:
+                equation = 2 * m + 1
+                while equation:
+                    equation ^= pivots.setdefault(equation.bit_length(), equation)
+            if 1 in pivots:
+                return '-1'
+            # For equal sets the last row seen has the smallest input index.
+            available = sum(dict(zip(map(frozenset, lines), BITS)).values())
+    else:
+        budget = 5 if answers.count('-1') * 3 > len(answers) else 10
+    solution = search(unit, available, ctx, budget)
     if solution < 0:
         return '-1'
     answer = []
     while solution:
-        i = solution.bit_length() - 1
-        answer.append(INDEX[n - 1 - i])
+        i = solution.bit_length()
+        answer.append(INDEX[n - i])
         solution -= BITS[i]
     return ' '.join(answer)
 
 
-LABEL = bytes.maketrans(b'0123456789 \n', bytes(range(10)) + b'\x10\x18')
-DECODE = bytes.maketrans(bytes(range(160, 170)) + bytes(range(240, 250)) + b'\x08',
-                         bytes(range(10)) * 2 + b'|')
+DIGITS = b'\0\1\2\3\4\5\6\7\b\t'
+LABEL = bytes.maketrans(b'0123456789 \n', DIGITS + b'\x10\x11')
+DECODE = bytes.maketrans(b'\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9'
+                         b'\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\1', DIGITS * 2 + b'|')
 
 
-def unpack(data):
-    # Each token ends just before a separator. At the last digit, take
-    # ten times the previous byte plus this digit. A preceding space or
-    # LF tags a single digit with 160 or 240. All sums fit in one byte.
+def solve(data):
+    # At each separator keep the preceding byte (10 * previous + digit)
+    # and the separator's low bit (1 for LF). Single digits have offsets
+    # 160 and 170. The final LF leaves an empty line to stop the loop.
     data = b' ' + data
     size = len(data)
     raw = int.from_bytes(data.translate(LABEL), 'little')
     marks = raw & int.from_bytes(b'\x10' * size, 'little')
-    packed = ((raw * 2561) & (marks * 255 >> 12)) | ((marks >> 1) & raw)
-    return packed.to_bytes(size, 'little').translate(DECODE, b'\x00').split(b'|')
-
-
-def solve(data):
-    lines = unpack(data)
+    packed = (raw * 2561) & (marks * 511 >> 12)
+    lines = packed.to_bytes(size, 'little').translate(DECODE, b'\x00').split(b'|')
     answers = []
     i = 1
-    for _ in range(lines[0][0]):
+    while lines[i]:
         n, count = lines[i]
-        answers.append(cover(lines[i+n:i:-1], n, count))
+        answers.append(cover(lines[i+n:i:-1], n, count, answers))
         i += n + 1
     return '\n'.join(answers)
 
 
 if __name__ == '__main__':
-    src = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
-    dst = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
+    src = os.getenv('MAKEFUN_INPUT_DIR', '/input')
     name, = os.listdir(src)
-    with open(src + '/' + name, 'rb', 0) as fin, open(dst + '/' + name[:-3] + '.out', 'wb') as fout:
+    dst = os.getenv('MAKEFUN_OUTPUT_DIR', '/output')
+    with open(f'{src}/{name}', 'rb', 0) as fin, open(f'{dst}/{name[:-3]}.out', 'wb') as fout:
         fout.write(solve(fin.read()).encode())
     os._exit(0)
