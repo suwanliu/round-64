@@ -19,27 +19,27 @@ def prepare(i, rows, lines, columns, keep):
     mask = LANES[j]
     conflict = columns[j]
     for j in line:
-        mask = mask | LANES[j]
-        conflict = conflict | columns[j]
+        mask |= LANES[j]
+        conflict |= columns[j]
     rows[i] = mask
     keep[i] = FULL - conflict
     return mask
 
 
 def search(left, available, ctx, budget=0):
-    table, rows, lines, memo, columns, keep, unit, tries = ctx
+    table, rows, lines, memo, columns, keep, unit, step, tries = ctx
     selected = 0
     while left:
-        # Adding STEP subtracts 1 or 2 per column, depending on the borrow.
+        # Adding step subtracts 1 or 2 per column, depending on the borrow.
         # For an even lane 2*x both expose emptiness and clear the same bit
         # when intersected with 2*x.
         active = table & (available * unit)
-        rest = active + STEP
+        rest = active + step
         if rest & left:
             return -1
 
         work = active & rest
-        while not (forced := (pending := work + STEP) & left):
+        while not (forced := (pending := work + step) & left):
             if budget <= 5 and (budget <= 0 or available.bit_count() < 2 * left.bit_count()):
                 break
             i = available.bit_length()
@@ -73,7 +73,7 @@ def search(left, available, ctx, budget=0):
             return memo[available] | selected
         while not forced:
             work &= pending
-            forced = (pending := work + STEP) & left
+            forced = (pending := work + step) & left
         choices = columns[forced.bit_length() // 67] & available
         best = -1
         while choices:
@@ -93,7 +93,7 @@ def search(left, available, ctx, budget=0):
 
 def cover(lines, n, count, answers):
     # Reversed rows put the earliest index at the highest bit.
-    lines.insert(0, b'')
+    lines[0] = b''
     columns = [0] * count
     for bit, row in zip(BITS, lines):
         for j in row:
@@ -101,19 +101,22 @@ def cover(lines, n, count, answers):
     table = 0
     for m in columns[::-1]:
         table = (table << 66) | m
-    left = ALL >> (1980 - 66 * count)
-    ctx = table << 1, [0] * 65, lines, {}, columns, [0] * 65, left >> 64, iter(b'\x03' * 32)
+    # Keep only the active width. A truncated first lane starts with a borrow.
+    shift = 1980 - 66 * count
+    left = ALL >> shift
+    ctx = table << 1, [0] * 65, lines, {}, columns, [0] * 65, left >> 64, STEP >> shift, iter(b'\x03' * 32)
     entries = table.bit_count()
     available = (1 << n) - 1
     if entries * 5 < 14 * n:
         budget = 22
-        if entries < 2 * n + count % 2 or columns[0] in columns[1:]:
+        # Dense pair graphs can have odd components even with an even total.
+        if entries < 2 * n + (count % 2 or n >= 2 * count - 4) or columns[0] in columns[1:]:
             # An inconsistent equation modulo two rules out a cover.
             pivots = {}
             for m in columns:
-                equation = 2 * m + 1
-                while equation:
-                    equation ^= pivots.setdefault(equation.bit_length(), equation)
+                m = m + m + 1
+                while m:
+                    m ^= pivots.setdefault(m.bit_length(), m)
             if 1 in pivots:
                 return '-1'
             # For equal sets the last row seen has the smallest input index.
@@ -121,14 +124,12 @@ def cover(lines, n, count, answers):
     else:
         budget = 5 if answers.count('-1') * 3 > len(answers) else 10
     solution = search(left, available, ctx, budget)
-    if solution < 0:
-        return '-1'
     answer = []
-    while solution:
+    while solution > 0:
         i = solution.bit_length()
         answer.append(INDEX[n - i])
         solution -= BITS[i]
-    return ' '.join(answer)
+    return ' '.join(answer) or '-1'
 
 
 DIGITS = b'\0\1\2\3\4\5\6\7\b\t'
@@ -151,7 +152,9 @@ def solve(data):
     i = 1
     while lines[i]:
         n, count = lines[i]
-        answers.append(cover(lines[i+n:i:-1], n, count, answers))
+        # Reserve the first slot of this private slice for the zero bit.
+        # The next header or final sentinel stays intact in the source list.
+        answers.append(cover(lines[i+n+1:i:-1], n, count, answers))
         i += n + 1
     return '\n'.join(answers)
 
@@ -160,6 +163,8 @@ if __name__ == '__main__':
     src = os.getenv('MAKEFUN_INPUT_DIR', '/input')
     name, = os.listdir(src)
     dst = os.getenv('MAKEFUN_OUTPUT_DIR', '/output')
-    with open(f'{src}/{name}', 'rb', 0) as fin, open(f'{dst}/{name[:-3]}.out', 'wb') as fout:
-        fout.write(solve(fin.read()).encode())
+    fin = open(f'{src}/{name}', 'rb', 0)
+    fout = open(f'{dst}/{name[:-3]}.out', 'wb')
+    fout.write(solve(fin.read()).encode())
+    fout.close()
     os._exit(0)
