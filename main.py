@@ -1,9 +1,11 @@
 import os
 
 # Row codes are indexed by bit length. Slot zero represents an empty set.
-BITS = [0] + [1 << i for i in range(64)]
-LANES = [1 << (65 * j) for j in range(30)]
-UNIT = sum(LANES)
+BITS = [0] + list(map((1).__lshift__, range(64)))
+# A column occupies 66 bits: padding, 64 candidates, then an empty flag.
+LANES = list(map((1).__lshift__, range(65, 1980, 66)))
+ALL = sum(LANES)
+STEP = (1 << 1980) - (ALL >> 65)
 FULL = 2**64 - 1
 INDEX = ('0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 '
          '16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 '
@@ -25,17 +27,19 @@ def prepare(i, rows, lines, columns, keep):
 
 
 def search(left, available, ctx, budget=0):
-    table, rows, lines, memo, columns, keep, guard, tries = ctx
+    table, rows, lines, memo, columns, keep, unit, tries = ctx
     selected = 0
     while left:
-        # Each column has a guard bit for detecting an empty candidate set.
-        active = table & (available * left)
-        rest = active - left
-        if rest & guard:
+        # Adding STEP subtracts 1 or 2 per column, depending on the borrow.
+        # For an even lane 2*x both expose emptiness and clear the same bit
+        # when intersected with 2*x.
+        active = table & (available * unit)
+        rest = active + STEP
+        if rest & left:
             return -1
 
         work = active & rest
-        while not (forced := ((guard - work) >> 64) & left):
+        while not (forced := (pending := work + STEP) & left):
             if budget <= 5 and (budget <= 0 or available.bit_count() < 2 * left.bit_count()):
                 break
             i = available.bit_length()
@@ -47,12 +51,14 @@ def search(left, available, ctx, budget=0):
             # Exhaustion ends speculation, leaving the exact search.
             budget -= next(tries, 64)
             # Removing a low bit from each column kept the highest choice.
-            work ^= mask << (i - 1)
+            work ^= mask >> (65 - i)
         if forced:
             if not work:
                 return selected | available
             while forced:
-                bit = columns[forced.bit_length() // 65] & available
+                # Flag j has bit length 66*(j+1), whose quotient by 67
+                # is j for every column in the allowed range.
+                bit = columns[forced.bit_length() // 67] & available
                 if not bit:
                     return -1
                 selected += bit
@@ -66,9 +72,9 @@ def search(left, available, ctx, budget=0):
         if available in memo:
             return memo[available] | selected
         while not forced:
-            work &= work - left
-            forced = ((guard - work) >> 64) & left
-        choices = columns[forced.bit_length() // 65] & available
+            work &= pending
+            forced = (pending := work + STEP) & left
+        choices = columns[forced.bit_length() // 67] & available
         best = -1
         while choices:
             i = choices.bit_length()
@@ -94,9 +100,9 @@ def cover(lines, n, count, answers):
             columns[j] = columns[j] + bit
     table = 0
     for m in columns[::-1]:
-        table = (table << 65) | m
-    unit = UNIT >> (1950 - 65 * count)  # 30 lanes of 65 bits
-    ctx = table, [0] * 65, lines, {}, columns, [0] * 65, unit << 64, iter(b'\x03' * 32)
+        table = (table << 66) | m
+    left = ALL >> (1980 - 66 * count)
+    ctx = table << 1, [0] * 65, lines, {}, columns, [0] * 65, left >> 64, iter(b'\x03' * 32)
     entries = table.bit_count()
     available = (1 << n) - 1
     if entries * 5 < 14 * n:
@@ -114,7 +120,7 @@ def cover(lines, n, count, answers):
             available = sum(dict(zip(map(frozenset, lines), BITS)).values())
     else:
         budget = 5 if answers.count('-1') * 3 > len(answers) else 10
-    solution = search(unit, available, ctx, budget)
+    solution = search(left, available, ctx, budget)
     if solution < 0:
         return '-1'
     answer = []
